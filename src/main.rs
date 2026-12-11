@@ -160,14 +160,122 @@ fn cancellable_output(
     })
 }
 
+fn probe_audio_duration(path: &Path, cancel: &AtomicBool) -> Result<f64, String> {
+    let output = cancellable_output(
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                "-i",
+            ])
+            .arg(path),
+        cancel,
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "Could not read audio duration for {}",
+            path.display()
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .ok_or_else(|| format!("No usable audio duration in {}", path.display()))
+}
+
+fn normalize_chapters(
+    files: &[String],
+    parent: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize),
+) -> Result<(tempfile::TempDir, Vec<f64>), String> {
+    let temp = tempfile::Builder::new()
+        .prefix(".m4b-maker-audio-")
+        .tempdir_in(parent)
+        .map_err(|error| error.to_string())?;
+    let mut list = std::fs::File::create(temp.path().join("input.ffconcat"))
+        .map_err(|error| error.to_string())?;
+    let mut durations = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        progress(index + 1);
+        let name = format!("{index}.wav");
+        let path = temp.path().join(&name);
+        let output = cancellable_output(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    file,
+                    "-map",
+                    "0:a:0",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s24le",
+                    "-rf64",
+                    "auto",
+                ])
+                .arg(&path),
+            cancel,
+        )
+        .map_err(|error| format!("Could not prepare chapter {file}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Could not prepare chapter {file}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        durations.push(probe_audio_duration(&path, cancel)?);
+        writeln!(list, "file {name}").map_err(|error| error.to_string())?;
+    }
+    Ok((temp, durations))
+}
+
+fn verify_export_audio(
+    path: &Path,
+    total_us: u64,
+    normalized: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let duration = probe_audio_duration(path, cancel)?;
+    let expected = total_us as f64 / 1_000_000.0;
+    // Prepared PCM durations are exact. Original single tracks can include padding.
+    let wrong_duration = if normalized {
+        (duration - expected).abs() > 0.05
+    } else {
+        duration + 0.12 < expected
+    };
+    if wrong_duration {
+        return Err(format!(
+            "Output audio duration differs from expected ({duration:.3}s, expected {expected:.3}s)"
+        ));
+    }
+    Ok(())
+}
+
 fn chapter_metadata(
     files: &[String],
+    prepared_durations: Option<&[f64]>,
     cancel: &AtomicBool,
 ) -> Result<(tempfile::NamedTempFile, u64), String> {
     let mut metadata = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     writeln!(metadata, ";FFMETADATA1").map_err(|e| e.to_string())?;
     let mut start = 0_u64;
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err("Cancelled".into());
         }
@@ -190,9 +298,16 @@ fn chapter_metadata(
         }
         let value: serde_json::Value =
             serde_json::from_slice(&probe.stdout).map_err(|e| e.to_string())?;
-        let duration = value["format"]["duration"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
+        let parsed_duration =
+            |value: &serde_json::Value| value.as_str().and_then(|text| text.parse::<f64>().ok());
+        let source_duration = value["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .and_then(|stream| parsed_duration(&stream["duration"]))
+            .or_else(|| parsed_duration(&value["format"]["duration"]));
+        let duration = prepared_durations
+            .map(|durations| durations[index])
+            .or(source_duration)
             .filter(|d| d.is_finite() && *d > 0.0 && *d < (u64::MAX / 1_000_000) as f64)
             .ok_or_else(|| format!("Cannot determine chapter duration for {file}"))?;
         let end = start
@@ -613,34 +728,7 @@ impl M4bApp {
             return;
         }
 
-        // Create the temp file for ffmpeg concat list
-        let mut tmp_file = match tempfile::NamedTempFile::new() {
-            Ok(f) => f,
-            Err(e) => {
-                if let Ok(mut log) = self.ffmpeg_output.lock() {
-                    *log = format!("❌ Failed to create temp file: {e}");
-                }
-                return;
-            }
-        };
-
         let input_list = format!("Input files: {}\n", self.files.len());
-        for file in &self.files {
-            // FFmpeg requires closing the quote, escaping the apostrophe,
-            // then reopening the quote around the rest of the path.
-            let escaped_file = file.replace('\'', "'\\''");
-            if let Err(e) = writeln!(tmp_file, "file '{}'", escaped_file) {
-                if let Ok(mut log) = self.ffmpeg_output.lock() {
-                    *log = format!("❌ Failed to write to temp file: {e}");
-                }
-                return;
-            }
-        }
-
-        // Close the file and move its cleanup owner into the export worker.
-        // The list stays available to FFmpeg and is deleted when the worker exits.
-        let concat_path = tmp_file.into_temp_path();
-
         let ffmpeg_output_clone = Arc::clone(&self.ffmpeg_output);
         let ctx_clone = ctx.clone();
         let artwork = self.artwork.clone();
@@ -659,9 +747,30 @@ impl M4bApp {
                 *status = "Preparing chapters…".into();
             }
             ctx_clone.request_repaint();
-            // Keep the temporary chapter file alive until FFmpeg has finished.
-            let (chapters, total_us) = match chapter_metadata(&files, &cancel) {
-                Ok(chapters) => chapters,
+            let destination = Path::new(&output_path);
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let preparation = (|| {
+                let normalized = if files.len() > 1 {
+                    Some(normalize_chapters(&files, parent, &cancel, |index| {
+                        if let Ok(mut status) = progress.lock() {
+                            *status = format!("Preparing audio {index}/{}…", files.len());
+                        }
+                        ctx_clone.request_repaint();
+                    })?)
+                } else {
+                    None
+                };
+                let durations = normalized
+                    .as_ref()
+                    .map(|(_, durations)| durations.as_slice());
+                let (chapters, total_us) = chapter_metadata(&files, durations, &cancel)?;
+                Ok::<_, String>((normalized, chapters, total_us))
+            })();
+            let (normalized, chapters, total_us) = match preparation {
+                Ok(preparation) => preparation,
                 Err(error) => {
                     if let Ok(mut log) = ffmpeg_output_clone.lock() {
                         log.push_str(&format!("Chapter preparation failed: {error}\n"));
@@ -679,11 +788,6 @@ impl M4bApp {
                 }
             };
             // Write beside the destination, then publish only after successful completion.
-            let destination = Path::new(&output_path);
-            let parent = destination
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
             let staged = match tempfile::Builder::new()
                 .prefix(".m4b-maker-")
                 .suffix(".m4b")
@@ -709,17 +813,29 @@ impl M4bApp {
                 "-nostats".to_string(),
                 "-loglevel".to_string(),
                 "warning".to_string(),
-                "-f".to_string(),
-                "concat".to_string(),
-                "-safe".to_string(),
-                "0".to_string(),
-                "-i".to_string(),
-                concat_path.to_string_lossy().to_string(),
+                "-xerror".into(),
+            ];
+            if let Some((temp, _)) = &normalized {
+                args.extend([
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "1".into(),
+                    "-i".into(),
+                    temp.path()
+                        .join("input.ffconcat")
+                        .to_string_lossy()
+                        .into_owned(),
+                ]);
+            } else {
+                args.extend(["-i".into(), files[0].clone()]);
+            }
+            args.extend([
                 "-f".into(),
                 "ffmetadata".into(),
                 "-i".into(),
                 chapters.path().to_string_lossy().into_owned(),
-            ];
+            ]);
 
             // Explicit mapping keeps only audio and the selected cover.
             if let Some(cover) = artwork {
@@ -868,10 +984,17 @@ impl M4bApp {
             // Finish logging before allowing another export to clear the log.
             let _ = stderr_thread.join();
 
+            let verification = if exit_code == 0 && !cancel.load(Ordering::SeqCst) {
+                verify_export_audio(staged.as_ref(), total_us, normalized.is_some(), &cancel)
+            } else {
+                Ok(())
+            };
             let message = if cancel.load(Ordering::SeqCst) {
                 "Conversion cancelled".to_owned()
             } else if exit_code != 0 {
                 format!("Conversion failed (code {exit_code}) — see details below")
+            } else if let Err(error) = verification {
+                format!("Could not verify completed audiobook: {error}")
             } else {
                 match staged.persist(destination) {
                     Ok(()) => "Conversion complete".to_owned(),
@@ -1427,7 +1550,8 @@ mod tests {
 
     #[test]
     fn chapter_preparation_honors_cancellation_before_probing() {
-        let error = chapter_metadata(&["unused.mp3".into()], &AtomicBool::new(true)).unwrap_err();
+        let error =
+            chapter_metadata(&["unused.mp3".into()], None, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(error, "Cancelled");
     }
 
@@ -1456,6 +1580,7 @@ mod tests {
         assert!(
             chapter_metadata(
                 &[bad.to_string_lossy().into_owned()],
+                None,
                 &AtomicBool::new(false)
             )
             .is_err()
@@ -1575,34 +1700,25 @@ mod tests {
             ],
             &audio,
         );
-        let second_audio = dir.path().join("chapter two.mp3");
+        let second_audio = dir.path().join("chapter two.wav");
         run(
-            &["-f", "lavfi", "-i", "anullsrc", "-t", "0.2"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=600:sample_rate=32000",
+                "-t",
+                "0.2",
+                "-c:a",
+                "pcm_s24le",
+            ],
             &second_audio,
         );
         let files = vec![
             audio.to_string_lossy().into_owned(),
             second_audio.to_string_lossy().into_owned(),
         ];
-        let duration_probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "json",
-            ])
-            .arg(&audio)
-            .output()
-            .unwrap();
-        let duration_value: serde_json::Value =
-            serde_json::from_slice(&duration_probe.stdout).unwrap();
-        let expected_boundary = duration_value["format"]["duration"]
-            .as_str()
-            .unwrap()
-            .parse::<f64>()
-            .unwrap();
+        let expected_boundary = 0.2; // Decoded MP3 length excludes encoder padding.
         let detected = detect_book_info(&files);
         assert!(detected.artwork.is_some());
         for (name, artwork) in [
@@ -1688,6 +1804,14 @@ mod tests {
 
             let streams = value["streams"].as_array().unwrap();
             assert!(streams.iter().any(|s| s["codec_name"] == "aac"));
+            let duration = probe_audio_duration(&output, &AtomicBool::new(false)).unwrap();
+            assert!(
+                verify_export_audio(&output, 1_000_000, true, &AtomicBool::new(false)).is_err()
+            );
+            assert!(
+                (0.38..=0.45).contains(&duration),
+                "Incomplete mixed audio: {duration}"
+            );
             assert_eq!(
                 streams
                     .iter()
