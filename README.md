@@ -1,7 +1,11 @@
 # m4b-maker
 a Rust app to take mp3's and make an Audiobook in .m4b format.  
 
-### To run it:
+## macOS download
+
+The [latest release](https://github.com/KwisatzJim/m4b-maker/releases/latest) includes an Apple Silicon executable. Extract the ZIP and run `./m4b-maker` from its folder in Terminal. Install FFmpeg and ensure both `ffmpeg` and `ffprobe` are available on your Terminal's PATH.
+
+## Build from source
 
 install rust
 
